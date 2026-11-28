@@ -25,6 +25,7 @@ import logging
 import re
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -205,84 +206,99 @@ def _sweep_key(r: dict[str, Any], countries: set[str] | None = None) -> tuple[in
 def poll_boards(store: Any, boards: list[dict[str, Any]], *, engine: MatchEngine | None = None,
                 dry_run: bool = False, max_requests_per_vendor: int = 3000,
                 deadline: float | None = None) -> dict[str, Any]:
-    """Poll boards vendor by vendor. `deadline` (time.monotonic()): stop starting boards after it; the rest stay due."""
+    """Poll every vendor at once: one thread per vendor, that vendor's boards one after another, so no ATS ever sees
+    two of our clients at once. `deadline` (time.monotonic()): stop starting boards after it; the rest stay due."""
     engine = engine or MatchEngine.load()
     by_vendor: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for b in boards:
         by_vendor[b["ats_type"]].append(b)
     totals: dict[str, Any] = {"boards": 0, "postings": 0, "matched": 0, "errors": 0, "vendors": {},
                               "stopped_at_budget": False}
-    for vendor, items in by_vendor.items():
-        source_id = f"ats_{vendor}"
-        spec = SourceSpec(id=source_id, adapter=vendor, kind="ats", rank=10)
-        run_id = new_run_id(source_id)
-        started = utcnow()
-        known = {} if dry_run else store.known_versions(source_id)
-        all_versions, all_sightings, all_matches, poll_rows = [], [], [], []
-        vstats = {"boards": 0, "postings": 0, "matched": 0, "errors": 0, "requests": 0}
-        status = "success"
-        with PoliteClient(source_id, rps=VENDOR_RPS.get(vendor, 1.0), max_requests=max_requests_per_vendor) as http:
-            for b in items:
-                if deadline is not None and time.monotonic() > deadline:
-                    totals["stopped_at_budget"] = True
-                    break
-                extra = _extra(b)
-                extra.setdefault("company_name", b.get("company_name"))
-                purpose = extra.get("track") == "purpose"
-                err = None
-                try:
-                    code, postings = FETCHERS[vendor](http, b["ats_slug"], extra,
-                                                      lambda title: engine.wants_detail(title, purpose=purpose))
-                except BudgetExceeded as exc:
-                    status, err = "partial", str(exc)
-                    code, postings = 0, []
-                except Blocked as exc:
-                    code, postings, err = exc.status or 403, [], str(exc)[:300]
-                    vstats["errors"] += 1
-                except Exception as exc:  # noqa: BLE001
-                    code, postings, err = 0, [], f"{type(exc).__name__}: {exc}"[:300]
-                    vstats["errors"] += 1
-                n_eu = n_title = n_match = 0
-                for p in postings:
-                    if extra.get("track") and extra["track"] not in p.tags:
-                        p.tags.append(extra["track"])
-                    title_ok = engine.title_verdict(p.title, purpose=purpose).tier != "excluded"
-                    loc = classify_location(workplace=p.workplace, title=p.title, location_raw=p.location_raw,
-                                            remote_scope=p.remote_scope, countries_structured=p.countries,
-                                            description="")
-                    n_title += title_ok
-                    n_eu += loc.section is not None
-                    n_match += title_ok and loc.section is not None
-                v, s, m, st = process_postings(postings, spec=spec, engine=engine, known=known, run_id=run_id)
-                all_versions += v
-                all_sightings += s
-                all_matches += m
-                vstats["boards"] += 1
-                vstats["postings"] += len(postings)
-                vstats["matched"] += st["matched"]
-                poll_rows.append({"ats_type": vendor, "ats_slug": b["ats_slug"], "run_id": run_id,
-                                  "polled_at": utcnow(), "http_status": code, "n_jobs": len(postings), "n_eu": n_eu,
-                                  "n_title_ok": n_title, "n_matched": n_match, "error": err})
-                if err and "budget" in err:
-                    break
-            vstats["requests"] = http.stats.requests
-        if not dry_run:
-            store.append("posting_versions", all_versions)
-            store.append("posting_sightings", all_sightings)
-            store.append("matches", all_matches)
-            store.append("ats_poll_results", poll_rows)
-            store.append("source_runs", [{
-                "run_id": run_id, "source_id": source_id, "kind": "ats", "runner": get_settings().runner,
-                "trigger": "ats_poll", "started_at": started, "finished_at": utcnow(), "status": status,
-                "requests": vstats["requests"], "records_fetched": vstats["postings"],
-                "new_versions": len(all_versions), "sightings": len(all_sightings), "matched": vstats["matched"],
-                "dropped": len(all_matches) - vstats["matched"], "error": None,
-                "rule_version": engine.rule_version, "code_version": code_version(),
-            }])
+    if not dry_run:
+        store.init()                          # the vendor threads' own connections find the file already in WAL mode
+    with ThreadPoolExecutor(max_workers=len(by_vendor) or 1, thread_name_prefix="ats") as pool:
+        futures = {vendor: pool.submit(_poll_vendor, store, vendor, items, engine=engine, dry_run=dry_run,
+                                       max_requests=max_requests_per_vendor, deadline=deadline)
+                   for vendor, items in by_vendor.items()}
+    for vendor, fut in futures.items():
+        vstats, stopped = fut.result()
         totals["vendors"][vendor] = vstats
+        totals["stopped_at_budget"] |= stopped
         for k in ("boards", "postings", "matched", "errors"):
             totals[k] += vstats[k]
     return totals
+
+
+def _poll_vendor(store: Any, vendor: str, items: list[dict[str, Any]], *, engine: MatchEngine, dry_run: bool,
+                 max_requests: int, deadline: float | None) -> tuple[dict[str, Any], bool]:
+    source_id = f"ats_{vendor}"
+    spec = SourceSpec(id=source_id, adapter=vendor, kind="ats", rank=10)
+    run_id = new_run_id(source_id)
+    started = utcnow()
+    known = {} if dry_run else store.known_versions(source_id)
+    all_versions, all_sightings, all_matches, poll_rows = [], [], [], []
+    vstats = {"boards": 0, "postings": 0, "matched": 0, "errors": 0, "requests": 0}
+    status = "success"
+    stopped = False
+    with PoliteClient(source_id, rps=VENDOR_RPS.get(vendor, 1.0), max_requests=max_requests) as http:
+        for b in items:
+            if deadline is not None and time.monotonic() > deadline:
+                stopped = True
+                break
+            extra = _extra(b)
+            extra.setdefault("company_name", b.get("company_name"))
+            purpose = extra.get("track") == "purpose"
+            err = None
+            try:
+                code, postings = FETCHERS[vendor](http, b["ats_slug"], extra,
+                                                  lambda title: engine.wants_detail(title, purpose=purpose))
+            except BudgetExceeded as exc:
+                status, err = "partial", str(exc)
+                code, postings = 0, []
+            except Blocked as exc:
+                code, postings, err = exc.status or 403, [], str(exc)[:300]
+                vstats["errors"] += 1
+            except Exception as exc:  # noqa: BLE001
+                code, postings, err = 0, [], f"{type(exc).__name__}: {exc}"[:300]
+                vstats["errors"] += 1
+            n_eu = n_title = n_match = 0
+            for p in postings:
+                if extra.get("track") and extra["track"] not in p.tags:
+                    p.tags.append(extra["track"])
+                title_ok = engine.title_verdict(p.title, purpose=purpose).tier != "excluded"
+                loc = classify_location(workplace=p.workplace, title=p.title, location_raw=p.location_raw,
+                                        remote_scope=p.remote_scope, countries_structured=p.countries,
+                                        description="")
+                n_title += title_ok
+                n_eu += loc.section is not None
+                n_match += title_ok and loc.section is not None
+            v, s, m, st = process_postings(postings, spec=spec, engine=engine, known=known, run_id=run_id)
+            all_versions += v
+            all_sightings += s
+            all_matches += m
+            vstats["boards"] += 1
+            vstats["postings"] += len(postings)
+            vstats["matched"] += st["matched"]
+            poll_rows.append({"ats_type": vendor, "ats_slug": b["ats_slug"], "run_id": run_id,
+                              "polled_at": utcnow(), "http_status": code, "n_jobs": len(postings), "n_eu": n_eu,
+                              "n_title_ok": n_title, "n_matched": n_match, "error": err})
+            if err and "budget" in err:
+                break
+        vstats["requests"] = http.stats.requests
+    if not dry_run:
+        store.append("posting_versions", all_versions)
+        store.append("posting_sightings", all_sightings)
+        store.append("matches", all_matches)
+        store.append("ats_poll_results", poll_rows)
+        store.append("source_runs", [{
+            "run_id": run_id, "source_id": source_id, "kind": "ats", "runner": get_settings().runner,
+            "trigger": "ats_poll", "started_at": started, "finished_at": utcnow(), "status": status,
+            "requests": vstats["requests"], "records_fetched": vstats["postings"],
+            "new_versions": len(all_versions), "sightings": len(all_sightings), "matched": vstats["matched"],
+            "dropped": len(all_matches) - vstats["matched"], "error": None,
+            "rule_version": engine.rule_version, "code_version": code_version(),
+        }])
+    return vstats, stopped
 
 
 # ------------------------------------------------------------------ resolve

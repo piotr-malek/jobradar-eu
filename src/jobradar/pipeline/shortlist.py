@@ -143,7 +143,7 @@ def select_items(store: Any, engine: MatchEngine, *, since: datetime, now: datet
     clusters = cluster_rows(rows, ranks)
     sent = store.sent_dedup_keys()
     stats["clusters"] = len(clusters)
-    elsewhere = {f"fz:{k}" for r in store.elsewhere_dropped(since, engine.rule_version)
+    elsewhere = {f"fz:{k}" for r in store.elsewhere_dropped(since)
                  if (k := fz_key(r.get("company"), r.get("title")))}
     items: list[Item] = []
     already = copies = 0
@@ -340,7 +340,7 @@ def screen_queue(store: Any, *, llm: Any = None, deadline: float | None = None,
     hide_at = int(config.user_settings().get("hide_fit_at_or_below", LOW_FIT))
     hidden = 0
     for job_id, sc in res.items():
-        low = sc.get("fit") is not None and sc["fit"] <= hide_at
+        low = bool(sc.get("hiring_limit")) or (sc.get("fit") is not None and sc["fit"] <= hide_at)
         hidden += low
         store.execute(
             """UPDATE shortlist SET fit = :fit, summary = :summary, watch_out = :watch_out,

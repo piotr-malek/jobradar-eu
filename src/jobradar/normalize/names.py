@@ -14,6 +14,7 @@ _LEGAL = (
     r"gmbh(?: & co\.? kg)?|ag|se|kg|ltd\.?|limited|llc|l\.l\.c\.|inc\.?|incorporated|corp\.?|corporation|plc|"
     r"b\.?v\.?|n\.?v\.?|s\.?a\.?|s\.?a\.?s\.?|sarl|s\.?r\.?l\.?|s\.?l\.?|s\.?p\.?a\.?|oy|oyj|ab|as|a/s|aps|"
     r"sp\.? z o\.?o\.?|sp z oo|spolka z ograniczona odpowiedzialnoscia|s\.?k\.?a\.?|s\.?r\.?o\.?|kft\.?|"
+    r"aktiebolag|aktieselskab|aksjeselskap|osakeyhtio|aktiengesellschaft|spolka akcyjna|\(publ\)|"
     r"group|holding|holdings|co\.?"
 )
 _LEGAL_RE = re.compile(rf"(?:[,\s]+(?:{_LEGAL}))+\.?$")
@@ -43,7 +44,7 @@ _KEY_NOT_CITY = frozenset("enterprise delta hub rest aurora phoenix gold solo du
 _COMPANY_COUNTRY = re.compile(
     r"(?:\s+(?:poland|polska|polen|spain|espana|iberia|germany|deutschland|france|italy|italia|portugal|netherlands|"
     r"nederland|belgium|austria|switzerland|schweiz|ireland|uk|romania|czech republic|czechia|lithuania|latvia|estonia|"
-    r"sweden|denmark|norway|finland|hungary|bulgaria|greece|croatia|europe|emea|cee|global|international|"
+    r"sweden|sverige|denmark|danmark|norway|norge|finland|suomi|hungary|bulgaria|greece|croatia|europe|emea|cee|global|international|"
     r"technology center|delivery center|tech hub|io|com|ai|app|hq))+$")        # "Constructor.io" → "constructor"
 
 

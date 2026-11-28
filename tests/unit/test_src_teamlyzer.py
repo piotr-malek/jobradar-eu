@@ -1,17 +1,31 @@
 """Teamlyzer (PT, IT-only) — replayed list + detail fixtures; the get-job 302 is simulated (headers are not recorded)."""
 
+from datetime import datetime
 from pathlib import Path
 
 import httpx
+import pytest
 
 from jobradar.http.client import PoliteClient, ReplayTransport
 from fakes import fixture_engine
 from jobradar.models import short_hash
 from jobradar.sources.base import FetchContext, SourceSpec
+from jobradar.sources.boards import teamlyzer
 from jobradar.sources.boards.teamlyzer import strip_utm
 from jobradar.sources.registry import get_adapter
 
 FIX = Path(__file__).parents[1] / "fixtures" / "teamlyzer"
+
+
+class _RecordedDay(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 10, 26, tzinfo=tz)   # fixtures recorded then; their validThrough runs out from 2026-11-17
+
+
+@pytest.fixture(autouse=True)
+def _recorded_day(monkeypatch):
+    monkeypatch.setattr(teamlyzer, "datetime", _RecordedDay)
 
 
 class _Transport(httpx.BaseTransport):

@@ -373,7 +373,7 @@ def test_alert_boards_for_the_countries_once_each_and_ticked_ones_become_senders
 
     monkeypatch.setattr(config, "active_domains", lambda: {"business"})
     def user_sources():
-        return {"alert_senders": ["jobalerts-noreply@linkedin.com"]}
+        return {"alert_senders": ["jobalerts-noreply@linkedin.com", "jobs-noreply@linkedin.com"]}
     user_sources.cache_clear = lambda: None                               # config's cache reset calls it
     monkeypatch.setattr(config, "user_sources", user_sources)
     boards = wizard.alert_boards(["PL", "DE"])
@@ -388,8 +388,8 @@ def test_alert_boards_for_the_countries_once_each_and_ticked_ones_become_senders
     written = {}
     monkeypatch.setattr(wizard, "write_user_yaml", lambda name, data, merge=True: written.update(data))
     wizard.save_countries_sources({"countries": ["PL"], "alert_add": [",".join(indeed["senders"]), "wysylka.pracuj.pl"]})
-    assert written["alert_senders"] == ["jobalerts-noreply@linkedin.com", "indeed.com", "indeedemail.com",
-                                        "indeedmail.com", "wysylka.pracuj.pl"]
+    assert written["alert_senders"] == ["jobalerts-noreply@linkedin.com", "jobs-noreply@linkedin.com", "indeed.com",
+                                        "indeedemail.com", "indeedmail.com", "wysylka.pracuj.pl"]
 
 
 def test_alerts_step_lists_the_boards_to_follow_for_the_countries(wiz):

@@ -5,10 +5,14 @@ less, so remote and nearby jobs sort first. A job the matcher labelled remote ("
 whatever the model says, and remote work limited to one other EU country tops out at fit 4. A job whose location names
 a place outside the candidate's area with no stated mode, and whose text never mentions remote work, counts as
 "elsewhere" too. Work-arrangement sentences past the text clip are added after it, so the model sees them.
+When the posting's own words limit hiring to places outside the candidate's work area ("must be based in the United
+States"), the model quotes them; a quote found in the posting that names no EU place sets fit to 1, which hides the
+job. Salary, currency or the company's home country never count.
 
-It never drops a job: a failed batch, a spent quota or the time limit just means those jobs wait for the next night
-(`pipeline.shortlist.screen_queue`). The screen runs only when switched on (`modules.screen` in user/settings.yaml)
-and an API LLM is set.
+It never drops a job: a failed batch is tried again in two later passes after a pause (unless three failed in a row,
+which points to the provider being down), and what still fails, a spent quota or the time limit just means those
+jobs wait for the next night (`pipeline.shortlist.screen_queue`). The screen runs only when switched on
+(`modules.screen` in user/settings.yaml) and an API LLM is set.
 """
 
 from __future__ import annotations
@@ -17,11 +21,13 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from typing import Any
 
 from jobradar.apply.profile import profile_text
 from jobradar.llm.client import BudgetExhausted, LLMClient, LLMError
-from jobradar.normalize.location import extract_places, mentions_remote, single_country_remote
+from jobradar.normalize.location import (ELIGIBLE, _US_AUTH, country_names, extract_places, mentions_remote,
+                                        single_country_remote)
 from jobradar.normalize.text import clip, fold
 
 log = logging.getLogger(__name__)
@@ -29,6 +35,7 @@ log = logging.getLogger(__name__)
 BATCH = 10
 SMALL_BATCH = {"groq": 5}      # Groq's free tier allows 8K tokens a minute: 10 postings don't fit (Gemma: 4, 16K)
 MAX_FAILED_IN_A_ROW = 3
+RETRY_WAITS = (30, 90)      # s: batches that failed alone (a per-minute 429 burst) get two more passes
 DESC_CHARS = 3500
 WORK_SETUPS = ("remote", "home", "elsewhere", "unclear")
 ONE_COUNTRY_MAX_FIT = 4
@@ -41,6 +48,11 @@ WORK_PLACE = re.compile(
     r"days? (?:a|per|each) week|work from home|wfh|zdaln\w*|hybryd\w*|stacjonarn\w*|biur\w*|teletrabajo|"
     r"presencial|home ?-?office)\b")
 WORK_PLACE_CHARS = 700
+HIRING_CUE = re.compile(r"\b(?:only|must|based|located|resid\w*|live|living|authori[sz]\w*|eligib\w*|citizens?|"
+                        r"permanent|within|candidates? (?:in|from))\b")
+NOT_BLOCKED = re.compile(r"\b(?:europe|european union|eu|eea|emea|anywhere|worldwide)\b")
+OK_REGIONS = {"europe", "worldwide", "cet"}
+BAD_REGIONS = {"americas", "apac", "mena", "us_only"}
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -58,9 +70,10 @@ SCHEMA: dict[str, Any] = {
             "years_required": {"type": "string"},
             "contract": {"type": "string"},
             "deadline": {"type": "string"},
+            "hiring_limit": {"type": "string"},
         },
         "required": ["job_id", "fit", "summary", "watch_out", "salary", "instructions", "work_setup",
-                     "languages_required", "years_required", "contract", "deadline"],
+                     "languages_required", "years_required", "contract", "deadline", "hiring_limit"],
         "additionalProperties": False,
     }}},
     "required": ["jobs"],
@@ -73,10 +86,13 @@ Rules:
   4 = a priority role with minor gaps, or another target role; 3 = adjacent role or notable gaps; 2 = weak match;
   1 = clear mismatch.
   Don't lower fit for a hybrid or office setup: work_setup takes care of that.
-  A hard blocker caps fit at 2: the candidate can't be hired from where they live (residency or work authorization
-  outside {work_area}) or a required working language they don't speak ({languages} only). Name the blocker in watch_out.
-  Remote work limited to residents of one other EU country is not a hard blocker: such companies sometimes hire
-  elsewhere in the EU. Name it in watch_out and judge fit on the role.
+  A required working language they don't speak ({languages} only) caps fit at 2; name it in watch_out.
+  A job counts as limited to places outside {work_area} only when the posting text or Location says so in words
+  ("US-based candidates only", "must be authorized to work in the United States", "remote within Canada"). Never
+  infer it from the salary or its currency, the company's home country or offices, benefits or time zones. "Remote"
+  with no place is open to the candidate. When unsure, it is not limited and it is not a watch-out.
+  Remote work limited to residents of one other EU country is not a limit outside {work_area}: such companies
+  sometimes hire elsewhere in the EU. Name it in watch_out and judge fit on the role.
   When the posting text is missing or only a short listing summary, judge fit on the title, company and location;
   missing details are not a mismatch, so don't lower fit for them (without the text, 4 is the top: the code caps it).
 - summary: at most 160 characters, what the company/team does and the key skills or tools of the role. No hype, no
@@ -90,6 +106,8 @@ Rules:
 - years_required: the years of experience asked for ("3+ years"), else "".
 - contract: the contract type(s) stated (employment, B2B, freelance, fixed-term, part-time...), else "".
 - deadline: the application deadline as stated, else "".
+- hiring_limit: the exact words from the posting or Location that limit hiring to places outside {work_area}, copied
+  verbatim (at most one sentence), else "". Most postings: "".
 - instructions: explicit instructions to applicants written in the posting text (e.g. "start your answer with the word X",
   "mention Y in your cover letter", "apply via e-mail with subject Z"). Quote them briefly. Requirements, skills or
   what to emphasise are NOT instructions, and neither is "apply on our website". Empty list when there are none,
@@ -159,8 +177,32 @@ def _unlabelled_elsewhere(location: str, remote_text: bool | None) -> bool:
     return bool(cities) or (bool(countries) and home.home_country not in countries)
 
 
+def _hiring_limit(quote: Any, location: str, text: str) -> str:
+    """The model's quote of a hiring limit outside the candidate's work area, kept only when it is the posting's own
+    words, names a place outside the EU and the work area, and nothing in the location or text points to the
+    candidate's country or Europe."""
+    q = " ".join(str(quote or "").split())
+    folded = fold(q)
+    if not q or not HIRING_CUE.search(folded) or folded not in fold(" ".join(f"{location} {text}".split())):
+        return ""
+    home = _home()
+    ok = ELIGIBLE | home.eligible
+    countries, regions, _ = extract_places(q)
+    if countries & ok or regions & OK_REGIONS:
+        return ""
+    if not (countries or regions & BAD_REGIONS or _US_AUTH.search(folded)):
+        return ""
+    loc_countries, loc_regions, _ = extract_places(location)
+    body = fold(text)
+    home_name = fold(country_names().get(home.home_country or "", ""))
+    if (loc_countries & ok or loc_regions & OK_REGIONS or NOT_BLOCKED.search(body)
+            or (home_name and re.search(rf"\b{re.escape(home_name)}\b", body)) or home.names_home_area(text)):
+        return ""
+    return clip(q, 200)
+
+
 def _clean(r: dict[str, Any], location: str = "", text_chars: int | None = None,
-           remote_text: bool | None = None) -> dict[str, Any]:
+           remote_text: bool | None = None, text: str = "") -> dict[str, Any]:
     fit = r.get("fit")
     r = {k: (v.replace("**", "") if isinstance(v, str) else [str(x).replace("**", "") for x in v] if isinstance(v, list)
              else v) for k, v in r.items()}           # plain text in the app: drop markdown bold
@@ -183,11 +225,17 @@ def _clean(r: dict[str, Any], location: str = "", text_chars: int | None = None,
         fit = min(fit, ONE_COUNTRY_MAX_FIT)           # remote for one other EU country's residents: kept, never top
     if fit and text_chars is not None and text_chars < SHORT_TEXT:
         fit = min(fit, SHORT_TEXT_MAX_FIT)            # judged on the title alone: worth a look, not a top pick
+    limit = _hiring_limit(r.get("hiring_limit"), location, text)
+    watch = [clip(str(w), 140) for w in (r.get("watch_out") or []) if str(w).strip()]
+    if limit:
+        fit = 1 if fit else fit
+        watch = [clip(f"Hiring limit: {limit}", 140), *watch]
     return {
         "fit": fit,
         "work_setup": setup,
+        "hiring_limit": limit,
         "summary": clip(" ".join(str(r.get("summary") or "").split()), 160),
-        "watch_out": [clip(str(w), 140) for w in (r.get("watch_out") or []) if str(w).strip()][:3],
+        "watch_out": watch[:3],
         "salary": clip(str(r.get("salary") or "").strip(), 120),
         "instructions": [clip(str(i), 300) for i in (r.get("instructions") or []) if str(i).strip()][:5],
         **{k: clip(" ".join(str(r.get(k) or "").split()), 120)
@@ -219,38 +267,63 @@ def screen_jobs(jobs: list[dict[str, Any]], client: LLMClient | None = None, *,
     size = int(client.cfg.get("batch") or SMALL_BATCH.get(client.preset)
                or (4 if str(client.cfg.get("model") or "").startswith("gemma") else BATCH))
     out: dict[str, dict[str, Any]] = {}
-    failed = in_a_row = 0
+    pending = [jobs[i:i + size] for i in range(0, len(jobs), size)]
+    reasons: Counter[str] = Counter()
+    passes = 0
     try:
-        for i in range(0, len(jobs), size):
-            if deadline is not None and time.monotonic() >= deadline:
-                log.info("screen: time is up; %d jobs wait for the next night", len(jobs) - i)
+        for wait in (0, *RETRY_WAITS):
+            if not pending:
                 break
-            batch = jobs[i:i + size]
-            prompt = (f"Candidate profile:\n{profile}\n\nScreen these {len(batch)} postings:\n\n"
-                      + "\n\n".join(_job_block(j) for j in batch))
-            try:
-                res = client.json(prompt, SCHEMA, name="screen", system=system, max_tokens=450 * len(batch))
-            except BudgetExhausted as exc:
-                log.warning("screen: %s; %d jobs left unscreened", exc, len(jobs) - i)
-                break
-            except LLMError as exc:
-                failed += len(batch)
-                in_a_row += 1
-                log.warning("screen batch failed (%s); %d jobs unscreened", type(exc).__name__, len(batch))
-                if in_a_row >= MAX_FAILED_IN_A_ROW:
-                    log.warning("screen: %d failed batches in a row, stopping for tonight", in_a_row)
+            if wait:
+                if deadline is not None and time.monotonic() + wait >= deadline:
                     break
-                continue
-            in_a_row = 0
-            wanted = {j["job_id"]: (j.get("location") or "", len((j.get("description") or "").strip()),
-                                    mentions_remote(j.get("description") or "")) for j in batch}
-            for r in res.get("jobs") or []:
-                if isinstance(r, dict) and r.get("job_id") in wanted:
-                    out[r["job_id"]] = {**_clean(r, *wanted[r["job_id"]]), "model": client.label}
+                if client.sleep:
+                    time.sleep(wait)
+            passes += 1
+            failed: list[list[dict[str, Any]]] = []
+            in_a_row, stop = 0, False
+            for k, batch in enumerate(pending):
+                if deadline is not None and time.monotonic() >= deadline:
+                    log.info("screen: time is up; %d jobs wait for the next night", sum(map(len, pending[k:])))
+                    failed += pending[k:]
+                    stop = True
+                    break
+                prompt = (f"Candidate profile:\n{profile}\n\nScreen these {len(batch)} postings:\n\n"
+                          + "\n\n".join(_job_block(j) for j in batch))
+                try:
+                    res = client.json(prompt, SCHEMA, name="screen", system=system, max_tokens=450 * len(batch))
+                except BudgetExhausted as exc:
+                    log.warning("screen: %s; %d jobs left unscreened", exc, sum(map(len, pending[k:])))
+                    failed += pending[k:]
+                    stop = True
+                    break
+                except LLMError as exc:
+                    code = re.search(r"HTTP \d{3}", str(exc))
+                    reasons[code.group(0) if code else type(exc).__name__] += 1
+                    failed.append(batch)
+                    in_a_row += 1
+                    if in_a_row >= MAX_FAILED_IN_A_ROW:
+                        log.warning("screen: %d failed batches in a row, stopping for tonight", in_a_row)
+                        failed += pending[k + 1:]
+                        stop = True
+                        break
+                    continue
+                in_a_row = 0
+                wanted = {j["job_id"]: (j.get("location") or "", len((j.get("description") or "").strip()),
+                                        mentions_remote(j.get("description") or ""), j.get("description") or "")
+                          for j in batch}
+                for r in res.get("jobs") or []:
+                    if isinstance(r, dict) and r.get("job_id") in wanted:
+                        out[r["job_id"]] = {**_clean(r, *wanted[r["job_id"]]), "model": client.label}
+            pending = failed
+            if stop:
+                break
     finally:
         if own:
             client.close()
-    log.info("screen: %d/%d screened, %d in failed batches", len(out), len(jobs), failed)
+    log.info("screen: %d/%d screened in %d pass(es), %d left in failed batches%s", len(out), len(jobs), passes,
+             sum(map(len, pending)), "; failures: " + ", ".join(f"{r} x{n}" for r, n in reasons.most_common())
+             if reasons else "")
     return out
 
 

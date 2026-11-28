@@ -5,6 +5,7 @@ smaller slice), then the job-board fetch. The AI review and the Notion writes ar
 from __future__ import annotations
 
 import calendar
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -12,11 +13,12 @@ from typing import Any
 FREE_MINUTES = 2000
 SOFT_LIMIT = 1800            # leave room for manual runs and setup
 OVERHEAD = 2.0               # minutes per job GitHub bills beyond our own clock: runner start, pip install, state push
+BILLED_FACTOR = 1.1          # GitHub's monthly count ran ~10% above the sum of per-job rounded-up minutes (Nov 2026)
 
 
 def record(store: Any, kind: str, minutes: float, *, now: datetime | None = None) -> None:
     store.append("run_minutes", [{"kind": kind, "at": now or datetime.now(timezone.utc),
-                                  "minutes": round(minutes + OVERHEAD, 1)}])
+                                  "minutes": round(math.ceil(minutes + OVERHEAD) * BILLED_FACTOR, 1)}])
 
 
 def projection(store: Any, *, now: datetime | None = None) -> dict[str, Any]:

@@ -39,6 +39,11 @@ def test_dedup_company_and_title_keys():
     assert company_key("Sii Sp. z o.o.") == company_key("Sii Polska") == company_key("Sii Poland") == "sii"
     assert company_key("Logicalis Spain") == "logicalis" and company_key("EPAM Systems") == "epam systems"
     assert company_key("Constructor.io") == company_key("Constructor") == "constructor"
+    assert company_key("Axis Communications Aktiebolag") == company_key("Axis Communications") == "axis communications"
+    assert company_key("Getinge AB (publ)") == company_key("Getinge") == "getinge"
+    assert company_key("ERLI spółka akcyjna") == company_key("ERLI S.A.") == "erli"
+    assert company_key("SKF Sverige Aktiebolag") == company_key("SKF Sweden AB") == "skf"
+    assert company_key("GEA Group Aktiengesellschaft") == "gea"
     same = [("Data Governance Engineer (GCP)", "Data Engineer GCP (Governance)"),            # word order
             ("Revenue Operations Manager (EMEA)", "Revenue Operations Manager - EMEA"),
             ("Software Engineer, AI Data - College Park, MD, USA", "Software Engineer, AI Data - Malaga, Spain"),
@@ -71,6 +76,13 @@ def test_language():
     assert detect_language("We are looking for you to join our team and work with the data stack and have experience with SQL.")[0] == "en"
     assert language_requirements("Fluent German (C1) is required.")["de"] == "required"
     assert language_requirements("German is a plus.")["de"] == "plus"
+    assert language_requirements("Fluent and clear in English, both oral and written (no need to speak French!).")["fr"] == "mentioned"
+    assert language_requirements("Language: English (Danish not required)")["da"] == "mentioned"
+    assert language_requirements("The team works in English, so Danish isn't required.")["da"] == "mentioned"
+    assert language_requirements("Good communication skills in English. Finnish is welcome, but it is not required.")["fi"] == "mentioned"
+    assert language_requirements("Danish language is not a requirement, but fluent English language skills are.")["da"] == "mentioned"
+    assert language_requirements("Fluent English and conversational Spanish.")["es"] == "required"
+    assert language_requirements("Fluent German is a must, not required to relocate.")["de"] == "required"
 
 
 def test_parse_date():
@@ -226,6 +238,55 @@ def test_store_and_shortlist_end_to_end(tmp_path):
     assert build_shortlist(store, engine=engine)["status"] == "already_done"          # one shortlist per night
     out = build_shortlist(store, engine=engine, force=True)
     assert out["shortlisted"] == 0                                                   # shown jobs never come back
+
+
+def test_rematch_writes_matches_and_only_changed_drops(tmp_path):
+    from jobradar.pipeline.daily import ensure_rule_version
+
+    store = SQLiteStore(tmp_path / "state.db")
+    engine = MatchEngine.load()
+    _load(store, [_posting(i) for i in (1, 2, 3)] + [_posting(i, "Sales Manager") for i in (4, 5)], engine)
+    assert ensure_rule_version(store, engine) == 3                     # the 3 matches again, no unchanged drop
+    other = MatchEngine(engine.cfg, "v-other")
+    assert ensure_rule_version(store, other) == 3
+    assert len(store.read("matches")) == 11
+    current = store.query("SELECT decision, rule_version FROM v_matches_current")
+    assert sorted(r["decision"] for r in current) == ["drop", "drop", "match", "match", "match"]
+    assert {r["rule_version"] for r in current if r["decision"] == "match"} == {"v-other"}
+    assert len(store.candidates(NOW - timedelta(days=3), "v-other")) == 3
+    assert store.maintenance()["matches_replaced"] == 6                # older copies of the same decision
+    assert len(store.read("matches")) == 5 and len(store.candidates(NOW - timedelta(days=3), "v-other")) == 3
+
+
+def test_ats_vendors_are_polled_at_the_same_time(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from jobradar.pipeline import ats
+
+    threads: dict[str, set[str]] = {}
+    spans: dict[str, list[tuple[float, float]]] = {}
+
+    def fake(vendor):
+        def fetch(http, slug, extra, wants_detail):
+            threads.setdefault(vendor, set()).add(threading.current_thread().name)
+            start = time.monotonic()
+            time.sleep(0.3)
+            spans.setdefault(vendor, []).append((start, time.monotonic()))
+            return 200, [Posting(source=f"ats_{vendor}", source_job_id=slug, title="Data Engineer", company=slug,
+                                 url=f"https://example.com/{slug}", location_raw="Remote - Europe")]
+        return fetch
+
+    monkeypatch.setattr(ats, "FETCHERS", {"fake_a": fake("fake_a"), "fake_b": fake("fake_b")})
+    store = SQLiteStore(tmp_path / "state.db")
+    boards = [{"ats_type": v, "ats_slug": f"{v}-{i}"} for v in ("fake_a", "fake_b") for i in (1, 2)]
+    out = ats.poll_boards(store, boards)
+    assert out["boards"] == 4 and set(out["vendors"]) == {"fake_a", "fake_b"}
+    assert len(threads["fake_a"]) == len(threads["fake_b"]) == 1 and threads["fake_a"] != threads["fake_b"]
+    a, b = spans["fake_a"], spans["fake_b"]
+    assert a[0][1] <= a[1][0] and b[0][1] <= b[1][0]                   # one vendor's boards one after another
+    assert min(a[-1][1], b[-1][1]) > max(a[0][0], b[0][0])            # while the vendors overlap
+    assert len(store.read("ats_poll_results")) == 4 and len(store.read("source_runs")) == 2
 
 
 def test_skipped_jobs_never_come_back(tmp_path):

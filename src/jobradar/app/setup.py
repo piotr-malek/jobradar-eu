@@ -74,7 +74,8 @@ def _context(step_id: str) -> dict[str, Any]:
         ctx["cards"] = wizard.key_cards(config.user_sources().get("countries") or [])
         ctx["key_labels"] = wizard.KEY_LABELS
         ctx["env"] = {k: bool(v) for k, v in wizard.read_env().items()}
-        ctx["alert_senders"] = config.user_sources().get("alert_senders") or ["jobalerts-noreply@linkedin.com"]
+        ctx["alert_senders"] = config.user_sources().get("alert_senders") or ["jobalerts-noreply@linkedin.com",
+                                                                            "jobs-noreply@linkedin.com"]
         listed = " ".join(ctx["alert_senders"]).lower()             # the boxes follow the senders list shown
         ctx["alert_boards"] = [{**b, "added": bool(b["senders"]) and all(x in listed for x in b["senders"])}
                                for b in wizard.alert_boards(config.user_sources().get("countries") or [])]

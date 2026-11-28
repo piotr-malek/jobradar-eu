@@ -5,9 +5,11 @@ Shared by `jr run`, `jr probe` and `jr daily`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import statistics
 import time
 import threading
@@ -89,7 +91,19 @@ def match_row(p: Posting, m: MatchResult, now: datetime) -> dict[str, Any]:
     d = asdict(m)
     d.update({"version_hash": p.version_hash(), "matched_at": now, "source": p.source,
               "title": p.title[:500], "company": p.company[:300]})
+    d["fingerprint"] = match_fingerprint(d)
     return d
+
+
+def match_fingerprint(row: dict[str, Any]) -> str:
+    """Hash of what a decision says about a posting version, whatever the rule version and time. Text-derived
+    fields (stack, language, explain) are left out: a dropped posting's text isn't stored, so a re-match can't
+    rebuild them."""
+    d = {k: row.get(k) for k in ("posting_key", "version_hash", "decision", "drop_reason", "tier", "family",
+                                 "section", "work_mode")}
+    if d.get("drop_reason"):
+        d["drop_reason"] = re.sub(r"\d+", "#", d["drop_reason"])  # "stale: posted N days ago" grows daily
+    return hashlib.sha1(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def process_postings(

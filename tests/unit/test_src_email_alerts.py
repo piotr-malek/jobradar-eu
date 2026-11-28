@@ -93,6 +93,22 @@ def test_linkedin_single_card_with_work_mode():
     assert p.url == "https://www.linkedin.com/jobs/view/123456789/" and "SECRET" not in repr(p)
 
 
+def test_linkedin_recommended_and_similar_jobs():
+    """jobs-noreply mails (synthetic): an empty link wraps each card and the title follows it; the "Jobs similar to"
+    heading links to the viewed job but has no company line, so it is not a card."""
+    html = """<table><tr><td><a href="https://www.linkedin.com/comm/jobs/view/111?trk=h">Jobs similar to Data Engineer
+      at Viewed Co</a></td></tr>
+      <tr><td><a href="https://www.linkedin.com/comm/jobs/view/222?otpToken=SECRET"><img src="l.png"></a>
+          <p>Analytics Engineer</p><p>Acme · Lisbon (Hybrid)</p><p>Easy Apply</p></td></tr>
+      <tr><td><a href="https://www.linkedin.com/comm/jobs/view/333?otpToken=SECRET"></a>
+          <p>Data Engineer</p><p>Beta GmbH · Berlin, Germany (Remote)</p></td></tr></table>"""
+    posts = parse_alert("email_alerts", "linkedin", _msg(html), re.compile(DEFAULT_LINKS["linkedin"]))
+    assert [(p.source_job_id, p.title, p.company, p.location_raw, p.workplace) for p in posts] == [
+        ("linkedin:222", "Analytics Engineer", "Acme", "Lisbon", "hybrid"),
+        ("linkedin:333", "Data Engineer", "Beta GmbH", "Berlin, Germany", "remote")]
+    assert "easy_apply" in posts[0].tags and "SECRET" not in repr(posts)
+
+
 # ------------------------------------------------------------------ any sender (generic parser)
 def _gate(title: str) -> bool:
     return bool(re.search(r"\b(data|analytics)\b", title, re.I))

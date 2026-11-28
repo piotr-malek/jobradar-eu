@@ -45,10 +45,7 @@ VIEWS = {
             USING (posting_key)""",
     "v_matches_current": """
         SELECT * FROM (SELECT m.*, ROW_NUMBER() OVER (PARTITION BY m.posting_key ORDER BY m.matched_at DESC) AS rn
-                       FROM matches m
-                       WHERE m.rule_version = COALESCE(
-                         (SELECT rule_version FROM rule_versions ORDER BY created_at DESC LIMIT 1),
-                         (SELECT rule_version FROM matches ORDER BY matched_at DESC LIMIT 1))) WHERE rn = 1""",
+                       FROM matches m) WHERE rn = 1""",
     "v_drop_audit": """
         SELECT m.posting_key, m.source, m.title, m.company, m.drop_reason, m.matched_at, m.rule_version
         FROM v_matches_current m WHERE m.decision = 'drop'""",
@@ -281,6 +278,9 @@ class SQLiteStore:
                               FROM posting_versions WHERE observed_at >= :since) WHERE rn = 1""",
             {"since": since}, table="posting_versions")
 
+    def current_fingerprints(self) -> dict[str, str | None]:
+        return {k: fp for k, fp in self.conn.execute("SELECT posting_key, fingerprint FROM v_matches_current")}
+
     def rule_version_known(self, rule_version: str) -> bool:
         return bool(self.conn.execute("SELECT COUNT(*) FROM rule_versions WHERE rule_version = ?",
                                       (rule_version,)).fetchone()[0])
@@ -332,22 +332,24 @@ class SQLiteStore:
         return {"first_seen": _dt(r[0]), "postings": r[1], "postings_new": r[2], "matched": r[3],
                 "matched_new": r[4], "delivered": r[5], "delivered_new": r[6]}
 
-    def drop_counts(self, since: datetime, rule_version: str) -> list[tuple[str, int]]:
+    def drop_counts(self, since: datetime) -> list[tuple[str, int]]:
         from collections import Counter
 
         c: Counter[str] = Counter()
         for (reason,) in self.conn.execute(
-                "SELECT drop_reason FROM matches WHERE rule_version = ? AND decision = 'drop' AND matched_at >= ?",
-                (rule_version, _iso(since))):
+                """SELECT drop_reason FROM v_matches_current m WHERE decision = 'drop' AND EXISTS
+                     (SELECT 1 FROM posting_sightings s WHERE s.posting_key = m.posting_key AND s.seen_at >= ?)""",
+                (_iso(since),)):
             c[re.sub(r"\s*\(.*\)", "", reason or "")] += 1
         return c.most_common(12)
 
-    def elsewhere_dropped(self, since: datetime, rule_version: str) -> list[dict[str, Any]]:
+    def elsewhere_dropped(self, since: datetime) -> list[dict[str, Any]]:
         rows = self.conn.execute(
-            """SELECT DISTINCT company, title FROM matches WHERE rule_version = ? AND decision = 'drop'
+            """SELECT DISTINCT company, title FROM v_matches_current m WHERE decision = 'drop'
                AND (drop_reason LIKE 'hybrid outside%' OR drop_reason LIKE 'onsite outside%'
-                    OR drop_reason LIKE 'on-site only%') AND matched_at >= ?""",
-            (rule_version, _iso(since))).fetchall()
+                    OR drop_reason LIKE 'on-site only%')
+               AND EXISTS (SELECT 1 FROM posting_sightings s WHERE s.posting_key = m.posting_key AND s.seen_at >= ?)""",
+            (_iso(since),)).fetchall()
         return [{"company": c, "title": t} for c, t in rows]
 
     def job_postings(self, job_ids: list[str]) -> list[dict[str, Any]]:
@@ -393,7 +395,8 @@ class SQLiteStore:
     # ------------------------------------------------------------- upkeep
     def maintenance(self, *, desc_days: int = 30, sightings_days: int = 45, vacuum: bool = False) -> dict[str, int]:
         """Trim descriptions and raw payloads older than `desc_days` (except on shortlisted jobs the user picked),
-        drop old sightings, and VACUUM when asked (weekly)."""
+        drop old sightings and match rows a newer row with the same decision replaced, and VACUUM when asked
+        (weekly)."""
         cut = _iso(datetime.now(timezone.utc) - timedelta(days=desc_days))
         keep = {pk for (keys,) in self.conn.execute(
             """SELECT member_posting_keys FROM shortlist WHERE job_id IN
@@ -413,9 +416,15 @@ class SQLiteStore:
                 (cut[:10],))
             sight = self.conn.execute("DELETE FROM posting_sightings WHERE seen_at < ?",
                                       (_iso(datetime.now(timezone.utc) - timedelta(days=sightings_days)),)).rowcount
+            replaced = self.conn.execute(
+                """DELETE FROM matches WHERE rowid IN (
+                     SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY posting_key, decision
+                                                                        ORDER BY matched_at DESC) AS rn
+                                        FROM matches) WHERE rn > 1)""").rowcount
         if vacuum:
             self.conn.execute("VACUUM")
-        return {"descriptions_trimmed": trimmed, "sightings_deleted": sight, "vacuumed": int(vacuum)}
+        return {"descriptions_trimmed": trimmed, "sightings_deleted": sight, "matches_replaced": replaced,
+                "vacuumed": int(vacuum)}
 
 
 _ALL_REPEATED = {f for spec in TABLES.values() for f, _t, m in spec[0] if m == "REPEATED"}

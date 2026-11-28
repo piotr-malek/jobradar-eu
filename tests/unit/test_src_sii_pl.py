@@ -1,10 +1,14 @@
 """sii_pl via sitemap_jsonld (job sitemap); offline replay of fixtures recorded 2026-10-24 (pages reduced to JSON-LD)."""
 
 import re
+from datetime import datetime
 from pathlib import Path
+
+import pytest
 
 from jobradar.http.client import PoliteClient, ReplayTransport
 from jobradar.sources.base import FetchContext, SourceSpec
+from jobradar.sources.generic import sitemap_jsonld
 from jobradar.sources.registry import get_adapter
 
 FIX = Path(__file__).parents[1] / "fixtures" / "sii_pl"
@@ -27,6 +31,17 @@ PARAMS = {
     "default_currency": "PLN"
 }
 GATE = re.compile(r"\b(?:data|etl|bi|analytics|analyst|snowflake|fabric)\b")
+
+
+class _RecordedDay(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 10, 24, tzinfo=tz)   # fixtures recorded then; lastmod_days 30 ran out from 2026-11-21
+
+
+@pytest.fixture(autouse=True)
+def _recorded_day(monkeypatch):
+    monkeypatch.setattr(sitemap_jsonld, "datetime", _RecordedDay)
 
 
 def _run():

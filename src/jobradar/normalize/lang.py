@@ -85,6 +85,8 @@ _SOFT = (
     r"von vorteil|wunschenswert|un plus|apprecie"
 )
 _SOFT_RE = re.compile(_SOFT)
+_NEG_BEFORE = re.compile(r"(?:no need to|(?:do not|don.?t|does not|doesn.?t|won.?t) need to|without)\s+(?:speak\s+|know\s+)?(?:any\s+)?$")
+_NEG_AFTER = re.compile(r"^[^.;!?\n]{0,30}?\b(?:is\s+not|isn.?t|not|no longer)\s+(?:required|needed|necessary|mandatory|a must|a requirement)\b(?!\s+to\b)")
 
 
 def language_requirements(text: str) -> dict[str, str]:
@@ -92,7 +94,9 @@ def language_requirements(text: str) -> dict[str, str]:
 
     Each mention is judged by a ±90-char window: a "nice to have / plus / mile
     widziane" cue makes it 'plus', a "fluent / C1 / required" cue makes it
-    'required'. Any required mention wins over plus mentions elsewhere.
+    'required'. A negated mention ("no need to speak French", "Danish isn't
+    required") counts as 'mentioned'. Any required mention wins over plus
+    mentions elsewhere.
     """
     t = fold(text[:12000])
     out: dict[str, str] = {}
@@ -100,7 +104,10 @@ def language_requirements(text: str) -> dict[str, str]:
         levels: set[str] = set()
         for m in re.finditer(rf"\b(?:{names})\b", t):
             window = t[max(0, m.start() - 90) : m.end() + 90]
-            if _SOFT_RE.search(window):
+            if (_NEG_BEFORE.search(t[max(0, m.start() - 40) : m.start()])
+                    or _NEG_AFTER.search(t[m.end() : m.end() + 80])):
+                levels.add("mentioned")
+            elif _SOFT_RE.search(window):
                 levels.add("plus")
             elif re.search(rf"\b(?:{_STRONG})\b", window):
                 levels.add("required")

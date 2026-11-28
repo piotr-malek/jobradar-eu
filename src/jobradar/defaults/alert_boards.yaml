@@ -120,7 +120,7 @@ countries:
     - {account_needed: null, alerts_url: 'https://www.jobscout24.ch', id: jobscout24_ch, name: JobScout24, roles: general, sender: jobscout24.ch, sender_verified: false, url: 'https://www.jobscout24.ch'}
     - {account_needed: true, alerts_url: 'https://www.job-room.ch', id: job_room, name: Job-Room (RAV), roles: general, sender: job-room.ch, sender_verified: false, url: 'https://www.job-room.ch'}
   EU:
-    - {account_needed: true, alerts_url: 'https://www.linkedin.com/jobs/', id: linkedin, name: LinkedIn Jobs, roles: general, sender: jobalerts-noreply@linkedin.com, sender_verified: true, url: 'https://www.linkedin.com/jobs/'}
+    - {account_needed: true, alerts_url: 'https://www.linkedin.com/jobs/', id: linkedin, name: LinkedIn Jobs, roles: general, sender: jobalerts-noreply@linkedin.com, sender_verified: true, senders: [jobs-noreply@linkedin.com], url: 'https://www.linkedin.com/jobs/'}
     - {account_needed: null, alerts_url: 'https://www.indeed.com/help/job-seekers/articles/204488890', id: indeed, name: Indeed (country sites), roles: general, sender: indeed.com, sender_verified: true, senders: [indeedemail.com, indeedmail.com], url: 'https://www.indeed.com'}
     - {account_needed: true, alerts_url: 'https://help.glassdoor.com/articles/en_US/Article/Job-Alerts-on-Glassdoor', id: glassdoor, name: Glassdoor, roles: general, sender: glassdoor.com, sender_verified: false, url: 'https://www.glassdoor.com'}
     - {account_needed: true, alerts_url: 'https://www.xing.com/jobs/search', id: xing_eu, name: XING, roles: general, sender: xing.com, sender_verified: false, url: 'https://www.xing.com/jobs'}

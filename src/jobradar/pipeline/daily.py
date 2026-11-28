@@ -22,7 +22,7 @@ from jobradar import config
 from jobradar.match.engine import MatchEngine
 from jobradar.models import Posting, utcnow
 from jobradar.pipeline import notion_sync
-from jobradar.pipeline.run import match_row
+from jobradar.pipeline.run import match_fingerprint, match_row
 from jobradar.sources.base import parse_date
 from jobradar.sources.registry import load_specs
 
@@ -47,14 +47,16 @@ def posting_from_row(r: dict[str, Any]) -> Posting:
 
 
 def ensure_rule_version(store: Any, engine: MatchEngine | None = None, *, days: int = 30, force: bool = False) -> int:
-    """When the matching rules changed (packs, profile, roles, overrides), re-match recent postings."""
+    """When the matching rules changed (packs, profile, roles, overrides), re-match recent postings. Writes a row for
+    every match (`candidates` reads matches under the current rule version) and for drops whose decision changed."""
     engine = engine or MatchEngine.load()
     if not force and store.rule_version_known(engine.rule_version):
         return 0
     specs = load_specs(all_sources=True)
+    current = store.current_fingerprints()
     rows = store.latest_versions(utcnow() - timedelta(days=days))
     now = utcnow()
-    matches = []
+    n, matches = 0, []
     for r in rows:
         p = posting_from_row(r)
         spec = specs.get(p.source)
@@ -62,11 +64,17 @@ def ensure_rule_version(store: Any, engine: MatchEngine | None = None, *, days: 
                          default_workplace=spec.default_workplace if spec else None, now=now)
         row = match_row(p, m, now)
         row["version_hash"] = r.get("version_hash")
+        row["fingerprint"] = match_fingerprint(row)
+        if m.decision == "drop" and current.get(p.posting_key) == row["fingerprint"]:
+            continue
         matches.append(row)
-    store.append("matches", matches)
+        if len(matches) >= 20000:
+            n += store.append("matches", matches)
+            matches = []
+    n += store.append("matches", matches)
     store.append("rule_versions", [{"rule_version": engine.rule_version, "created_at": now,
                                     "yaml": json.dumps(engine.cfg, ensure_ascii=False, default=str)[:200_000]}])
-    return len(matches)
+    return n
 
 
 def budget_minutes(kind: str = "daily") -> float:

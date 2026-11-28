@@ -14,7 +14,8 @@ Params:
   host       IMAP host (default imap.gmail.com)
   folder     mailbox or Gmail label to read (default INBOX)
   days       look-back window (default 3)
-  senders    sender addresses or domains (default: the known boards'); a {board: sender} map is accepted too
+  senders    sender addresses or domains (default: the known boards'); a {board: sender} map is accepted too.
+             LinkedIn sends saved-search alerts from jobalerts-noreply@ and recommended/similar jobs from jobs-noreply@
   links      {board: regex with a named group ``id``} for the known boards (checked on real alerts 2026-10-28;
              the links are direct, only utm/sendid query params)
 """
@@ -38,7 +39,7 @@ from jobradar.models import Posting, short_hash
 from jobradar.sources.base import FetchContext, adapter, to_float
 
 DEFAULT_SENDERS = {"pracuj": "wysylka.pracuj.pl", "theprotocol": "mailing.theprotocol.it",
-                   "linkedin": "jobalerts-noreply@linkedin.com"}
+                   "linkedin": ["jobalerts-noreply@linkedin.com", "jobs-noreply@linkedin.com"]}
 DEFAULT_LINKS = {
     "pracuj": r"https?://(?:www\.)?pracuj\.pl/praca/[^\s\"'?#]*,oferta,(?P<id>\d+)",
     "theprotocol": r"https?://(?:www\.)?theprotocol\.it/szczegoly/praca/[^\s\"'?#]*,oferta,(?P<id>[0-9a-f-]+)",
@@ -119,14 +120,19 @@ def _card_strings(a: Tag, oid: str, link_rx: re.Pattern[str], limit: int = 8) ->
     return out
 
 
-def _linkedin_offer(source: str, oid: str, a: Tag, link_rx: re.Pattern[str], received, subject: str) -> Posting:
-    """LinkedIn job card: the title link, then a "Company · Location (Remote)" line, then extras
-    ("Actively recruiting", "3 connections", "Easy Apply"). The e-mail's links carry tracking and a
-    one-time sign-in token (otpToken), so only the bare /jobs/view/<id>/ URL is kept."""
+def _linkedin_offer(source: str, oid: str, a: Tag, link_rx: re.Pattern[str], received,
+                    subject: str) -> Posting | None:
+    """LinkedIn job card: the title (in the link, or right after an empty link that wraps the card), then a
+    "Company · Location (Remote)" line, then extras ("Actively recruiting", "3 connections", "Easy Apply").
+    No such line means the link isn't a card ("Jobs similar to <job>" heading). The e-mail's links carry
+    tracking and a one-time sign-in token (otpToken), so only the bare /jobs/view/<id>/ URL is kept."""
     title = _clean(a.get_text(" ", strip=True))
     after = _card_strings(a, oid, link_rx)
-    line = next((t for t in after[:3] if " · " in t), "")
-    company, _, location = (s.strip() for s in line.partition(" · "))
+    at = next((i for i, t in enumerate(after[:4]) if " · " in t), None)
+    if at is None or not (title or at):
+        return None
+    title = title or after[at - 1]
+    company, _, location = (s.strip() for s in after[at].partition(" · "))
     workplace = None
     if wm := re.search(r"\((remote|hybrid|on-?site)\)\s*$", location, re.I):
         workplace = _LI_WORKPLACE[wm.group(1).lower()]
@@ -147,11 +153,14 @@ def parse_alert(source: str, board: str, msg: Message, link_rx: re.Pattern[str])
     out: dict[str, Posting] = {}
     for a in soup.find_all("a", href=True):
         m = link_rx.search(a["href"])
-        if not m or m.group("id") in out or not _clean(a.get_text(" ", strip=True)):
+        if not m or m.group("id") in out:
             continue
         oid = m.group("id")
         if board == "linkedin":
-            out[oid] = _linkedin_offer(source, oid, a, link_rx, received, subject)
+            if post := _linkedin_offer(source, oid, a, link_rx, received, subject):
+                out[oid] = post
+            continue
+        if not _clean(a.get_text(" ", strip=True)):
             continue
         block = _offer_block(a, oid, link_rx)
         links = [x for x in ([block] if block.name == "a" else block.find_all("a", href=True))
@@ -262,9 +271,9 @@ def _plain(msg: Message) -> list[str]:
 
 def _senders(value: object) -> list[str]:
     if isinstance(value, dict):
-        return [str(v) for v in value.values()]
+        return [str(x) for v in value.values() for x in ([v] if isinstance(v, str) else v)]
     out = [parseaddr(str(v))[1] or str(v).strip() for v in value or [] if str(v).strip()]
-    return list(dict.fromkeys(out)) or list(DEFAULT_SENDERS.values())
+    return list(dict.fromkeys(out)) or _senders(DEFAULT_SENDERS)
 
 
 @adapter("email_alerts")
@@ -285,7 +294,7 @@ def email_alerts(ctx: FetchContext) -> Iterator[Posting]:
             _, data = imap.search(None, key, f'"{sender}"', "SINCE", since)
             ids = [n for n in (data[0] or b"").split() if n not in done]
             ctx.notes.append(f"{sender}: {len(ids)} alert e-mails")
-            for num in ids[-int(p.get("max_messages", 40)):]:
+            for num in ids[-int(p.get("max_messages", 80)):]:  # LinkedIn alerts come every 2 h
                 done.add(num)
                 _, parts = imap.fetch(num, "(BODY.PEEK[])")
                 raw = next((x[1] for x in parts if isinstance(x, tuple)), None)

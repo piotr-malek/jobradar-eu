@@ -76,6 +76,7 @@
   "allow_emails": [
     "jobradar@users.noreply.github.com",
     "jobalerts-noreply@linkedin.com",
+    "jobs-noreply@linkedin.com",
     "jobs@x.com"
   ],
   "allow_email_domains": [

@@ -47,7 +47,7 @@ TABLES: dict[str, tuple[list[tuple[str, str, str]], str | None, list[str], int |
             ("work_mode", S, "NULLABLE"), ("countries", S, R), ("flags", S, R), ("stack_hits", S, R),
             ("seniority", S, "NULLABLE"), ("contract", S, R), ("posting_lang", S, "NULLABLE"),
             ("priority", F, "NULLABLE"), ("explain", S, "NULLABLE"), ("source", S, "NULLABLE"),
-            ("title", S, "NULLABLE"), ("company", S, "NULLABLE"),
+            ("title", S, "NULLABLE"), ("company", S, "NULLABLE"), ("fingerprint", S, "NULLABLE"),
         ],
         "matched_at", ["rule_version", "posting_key"], None,
     ),
